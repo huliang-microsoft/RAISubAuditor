@@ -1,0 +1,39 @@
+{
+  "email_to": [
+    "coreairaifte@microsoft.com",
+    "suxi@microsoft.com"
+  ],
+  "monitor_owners": [
+    "coreairaifte@microsoft.com"
+  ],
+  "subscriptions": [
+    {
+      "id": "c920e969-c175-44e3-a64b-d3009bafe279",
+      "name": "OpenAI RAI Dev",
+      "cost_threshold_usd": 0
+    },
+    {
+      "id": "f92fab0a-38b9-44ed-b800-2ed55fa1b9d9",
+      "name": "Kensho",
+      "cost_threshold_usd": 0
+    },
+    {
+      "id": "c830bb7a-83f5-45e3-81fc-3c2053e7d16f",
+      "name": "Cognitive Services Anomaly Finder API",
+      "cost_threshold_usd": 0
+    },
+    {
+      "id": "c09db252-0fb9-4669-bada-906e110ddd9b",
+      "name": "RAI AI Integrity Dev",
+      "cost_threshold_usd": 0
+    }
+  ],
+  "repositories": [
+    "https://dev.azure.com/msazure/Cognitive%20Services/_git/Service-ContentModerator-vnext",
+    "https://dev.azure.com/msazure/Cognitive%20Services/_git/Service-RAI-ContentFiltering",
+    "https://dev.azure.com/msazure/Cognitive%20Services/_git/RAI-Service-Ops-Platform",
+    "https://dev.azure.com/msazure/Cognitive%20Services/_git/Service-MetricsAdvisor-Common",
+    "https://dev.azure.com/msazure/Cognitive%20Services/_git/RAI-AbuseEngine"
+  ],
+  "usage_enabled": true
+}
