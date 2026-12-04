@@ -1,5 +1,8 @@
 param jobName string
-param recipient string
+@description('Semicolon-separated failure-alert email addresses')
+param recipients string
+
+var recipientList = filter(map(split(recipients, ';'), address => trim(address)), address => !empty(address))
 
 resource job 'Microsoft.App/jobs@2024-03-01' existing = {
   name: jobName
@@ -11,13 +14,12 @@ resource notifications 'Microsoft.Insights/actionGroups@2023-01-01' = {
   properties: {
     groupShortName: 'RAIDevMon'
     enabled: true
-    emailReceivers: [
-      {
-        name: 'monitor-owner'
-        emailAddress: recipient
-        useCommonAlertSchema: true
-      }
-    ]
+    emailReceivers: [for (address, i) in recipientList: {
+      // Keep the original receiver name so the existing subscription is preserved.
+      name: i == 0 ? 'monitor-owner' : 'monitor-owner-${i}'
+      emailAddress: address
+      useCommonAlertSchema: true
+    }]
   }
 }
 
