@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import csv
-import hashlib
 import html
 import io
 import json
@@ -11,6 +10,7 @@ import os
 import random
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -37,16 +37,22 @@ COST_MAX_INTERVAL = 300.0
 COST_THROTTLE_INTERVAL = 30.0
 COST_RECOVERY_SUCCESSES = 3
 COST_RECOVERY_FACTOR = 0.9
-# Cost Management query quotas are per tenant (600 QPU/hour) and shared with every caller in the tenant, so a
-# throttled run waits out the server cooldown (often ~30 minutes) within the 6-hour job timeout instead of failing.
+# Cost Management query quotas are per tenant (600 QPU/hour) and shared with every caller in the tenant. This is the
+# default wait for cost queries outside the job's main flow (for example local runs of collect_subscription).
 COST_RETRY_BUDGET_SECONDS = 5400
-# First attempt per subscription: wait at most this long, then report without cost and retry after delivery.
+# The job waits at most this long per cost query, then reports the subscription with its costs marked HTTP 429.
 COST_FIRST_PASS_BUDGET_SECONDS = 300
 COST_CACHE_PREFIX = "cost-cache"
+# The Activity Log is read one UTC day per request chain, in parallel; it throttles (HTTP 429) beyond a few readers.
+ACTIVITY_LOG_WORKERS = 3
+ACTIVITY_LOG_SELECT = "operationName,resourceId,eventTimestamp,properties"
+TREND_CHART_HEIGHT = 90
 
 
 class CostDataUnavailable(RuntimeError):
     """Cost Management throttled the query (HTTP 429) beyond the allowed wait; usage reporting can proceed."""
+
+
 # Repository search is expensive, so only costly resources with comparatively heavy usage are searched.
 REPOSITORY_SEARCH_MIN_COST_USD = 250.0
 REPOSITORY_SEARCH_USAGE_TOP_FRACTION = 0.25
@@ -394,20 +400,38 @@ def cost_rows(
     client: ArmClient, subscription_id: str, start: datetime, end: datetime,
     budget: float = COST_RETRY_BUDGET_SECONDS,
 ) -> list[dict[str, Any]]:
+    return cost_query(client, subscription_id, start, end, budget, {
+        "granularity": "None",
+        "aggregation": {"totalCost": {"name": "Cost", "function": "Sum"}},
+        "grouping": [
+            {"type": "Dimension", "name": "ResourceId"},
+            {"type": "Dimension", "name": "ResourceType"},
+            {"type": "Dimension", "name": "ResourceGroupName"},
+        ],
+    })
+
+
+def daily_cost_rows(
+    client: ArmClient, subscription_id: str, start: datetime, end: datetime,
+    budget: float = COST_RETRY_BUDGET_SECONDS,
+) -> list[dict[str, Any]]:
+    """Total subscription cost per UTC day, including charges not attributed to a resource."""
+    return cost_query(client, subscription_id, start, end, budget, {
+        "granularity": "Daily",
+        "aggregation": {"totalCost": {"name": "Cost", "function": "Sum"}},
+    })
+
+
+def cost_query(
+    client: ArmClient, subscription_id: str, start: datetime, end: datetime, budget: float,
+    dataset: dict[str, Any],
+) -> list[dict[str, Any]]:
     url = f"/subscriptions/{subscription_id}/providers/Microsoft.CostManagement/query?api-version=2023-03-01"
     body = {
         "type": "ActualCost",
         "timeframe": "Custom",
         "timePeriod": {"from": start.isoformat(), "to": (end - timedelta(seconds=1)).isoformat()},
-        "dataset": {
-            "granularity": "None",
-            "aggregation": {"totalCost": {"name": "Cost", "function": "Sum"}},
-            "grouping": [
-                {"type": "Dimension", "name": "ResourceId"},
-                {"type": "Dimension", "name": "ResourceType"},
-                {"type": "Dimension", "name": "ResourceGroupName"},
-            ],
-        },
+        "dataset": dataset,
     }
     rows: list[dict[str, Any]] = []
     visited: set[str] = set()
@@ -443,19 +467,21 @@ def cost_cache_hours() -> float:
 
 def cached_cost_rows(
     client: ArmClient, subscription_id: str, start: datetime, end: datetime,
-    budget: float = COST_RETRY_BUDGET_SECONDS,
+    budget: float = COST_RETRY_BUDGET_SECONDS, daily: bool = False,
 ) -> list[dict[str, Any]]:
     """Reuse a recent cost query for the same subscription and window, saving tenant-wide Cost Management quota.
 
     Cost data refreshes about every four hours, so reruns within COST_CACHE_HOURS gain nothing from re-querying.
-    Cache failures never fail the scan; they fall back to a live query.
+    Cache failures never fail the scan; they fall back to a live query. ``daily`` selects the per-day subscription
+    totals instead of the per-resource 30-day totals.
     """
+    fetch = daily_cost_rows if daily else cost_rows
     hours = cost_cache_hours()
     account = os.getenv("STORAGE_ACCOUNT")
     if hours <= 0 or not account:
-        return cost_rows(client, subscription_id, start, end, budget=budget)
+        return fetch(client, subscription_id, start, end, budget=budget)
     container = os.getenv("REPORT_CONTAINER", "reports")
-    name = f"{COST_CACHE_PREFIX}/{subscription_id}/{start:%Y%m%d}-{end:%Y%m%d}.json"
+    name = f"{COST_CACHE_PREFIX}/{subscription_id}/{start:%Y%m%d}-{end:%Y%m%d}{'-daily' if daily else ''}.json"
     url = f"https://{account}.blob.core.windows.net"
     try:
         with BlobServiceClient(url, credential=client.credential) as service:
@@ -474,7 +500,7 @@ def cached_cost_rows(
         pass
     except Exception as exc:
         LOG.warning("Cost cache read failed for %s (%s); querying Cost Management", subscription_id, type(exc).__name__)
-    rows = cost_rows(client, subscription_id, start, end, budget=budget)
+    rows = fetch(client, subscription_id, start, end, budget=budget)
     try:
         with BlobServiceClient(url, credential=client.credential) as service:
             service.get_blob_client(container, name).upload_blob(
@@ -1078,7 +1104,7 @@ def resource_name(resource_id: str) -> str:
 
 def subscription_resources(client: ArmClient, subscription_id: str) -> list[dict[str, Any]]:
     path = f"/subscriptions/{subscription_id}/resources"
-    url = f"{ARM}{path}?api-version=2021-04-01"
+    url = f"{ARM}{path}?api-version=2021-04-01&$expand=createdTime"
     resources: list[dict[str, Any]] = []
     visited: set[str] = set()
     while url:
@@ -1154,6 +1180,7 @@ def list_usage(
             "resource_id": resource_id,
             "resource_name": name,
             "resource_type": resource_type,
+            "created_time": resource.get("createdTime"),
             "status": "Unavailable",
             "unavailable_reason": "not_tracked",
             "signal": "No resource-specific usage rule",
@@ -1445,6 +1472,133 @@ def kpi_tiles(tiles: list[tuple[str, str, str, str]]) -> str:
     )
 
 
+def bar_chart(
+    days: list[str], values: list[float], tone: str, label: Callable[[float], str], zero_baseline: bool,
+) -> str:
+    """Email-safe daily bar chart built from table cells (no images or scripts, so Outlook renders it).
+
+    Counts change little relative to their size, so without ``zero_baseline`` the bars span the observed range;
+    the caption states that range so the scale is not misread."""
+    low = 0.0 if zero_baseline else min(values, default=0.0)
+    high = max(values, default=0.0)
+    color = TONES[tone][2]
+
+    def height(value: float) -> int:
+        if high <= low:
+            return TREND_CHART_HEIGHT // 2 if high > 0 else 0
+        scaled = round((value - low) / (high - low) * TREND_CHART_HEIGHT)
+        floor = 2 if zero_baseline and value > 0 else (6 if not zero_baseline else 0)
+        return max(floor, scaled)
+
+    width = f"{100 / max(1, len(values)):.2f}%"
+    cells = "".join(
+        f'<td width="{width}" valign="bottom" title="{html.escape(day)}: {html.escape(label(value))}" '
+        f'style="padding:0 1px;height:{TREND_CHART_HEIGHT}px;vertical-align:bottom">'
+        + (
+            f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td height="{bar}" '
+            f'bgcolor="{color}" style="height:{bar}px;background:{color};font-size:0;line-height:0">&nbsp;</td>'
+            "</tr></table>" if (bar := height(value)) else ""
+        )
+        + "</td>"
+        for day, value in zip(days, values, strict=True)
+    )
+    axis = (
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>'
+        + "".join(
+            f'<td align="{align}" style="{NOTE_STYLE};padding-top:2px">{html.escape(day[5:])}</td>'
+            for align, day in (("left", days[0]), ("center", days[len(days) // 2]), ("right", days[-1]))
+        )
+        + "</tr></table>"
+    ) if days else ""
+    scale = f"0 to {label(high)}" if zero_baseline else f"axis {label(low)} to {label(high)}"
+    return (
+        f'<div style="{NOTE_STYLE};text-align:right">{html.escape(scale)}</div>'
+        f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+        f'style="border-bottom:1px solid {BORDER};table-layout:fixed"><tr>{cells}</tr></table>{axis}'
+    )
+
+
+def chart_box(title: str, value: str, detail: str, chart: str, tone: str) -> str:
+    return (
+        f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+        f'style="border:1px solid {BORDER};border-top:4px solid {TONES[tone][2]};background:#ffffff">'
+        f'<tr><td style="padding:12px 14px">'
+        f'<div style="font-size:13px;font-weight:600;color:{TEXT}">{html.escape(title)}</div>'
+        f'<div style="font-size:22px;font-weight:700;line-height:1.2;color:{TEXT};margin-top:2px">{value}</div>'
+        f'<div style="{NOTE_STYLE};margin:2px 0 8px">{detail}</div>{chart}</td></tr></table>'
+    )
+
+
+def percent_change(values: list[float], window: int = 7) -> str:
+    recent, previous = sum(values[-window:]), sum(values[-2 * window:-window])
+    if len(values) < 2 * window or previous <= 0:
+        return ""
+    return f"{(recent - previous) / previous:+.0%} last {window} days vs the {window} before"
+
+
+def render_trends_html(trends: dict[str, Any] | None) -> str:
+    """Three 30-day charts: daily subscription cost, resource-group count and resource count."""
+    if not trends or not trends.get("days"):
+        return ""
+    days = trends["days"]
+    span = f"{days[0]} to {days[-1]} UTC"
+    boxes: list[str] = []
+    cost = trends.get("cost") or {}
+    if "daily" in cost:
+        series, currency = cost["daily"], cost["currency"]
+        change = percent_change(series)
+        boxes.append(chart_box(
+            "Daily cost (whole subscription)", f"{html.escape(currency)} {cost['total']:,.0f}",
+            html.escape(
+                f"Total over {len(days)} days, all charges; average {money(cost['total'] / len(days), currency)}/day"
+                + (f"; {change}" if change else "") + "."
+            ),
+            bar_chart(days, series, "blue", lambda value: money(value, currency), zero_baseline=True), "blue",
+        ))
+    else:
+        boxes.append(chart_box(
+            "Daily cost (whole subscription)", "n/a",
+            html.escape(f"Cost trend unavailable: {cost.get('error', 'not collected')}."), "", "gray",
+        ))
+    inventory = trends.get("inventory") or {}
+    for key, title, tone, created_key, deleted_key in (
+        ("resourceGroups", "Resource groups", "purple", "createdResourceGroups", "deletedResourceGroups"),
+        ("resources", "Resources", "green", "createdResources", "deletedResources"),
+    ):
+        series = inventory.get(key)
+        if not series:
+            boxes.append(chart_box(
+                title, "n/a", html.escape(f"Count trend unavailable: {inventory.get('error', 'not collected')}."),
+                "", "gray",
+            ))
+            continue
+        detail = (
+            f"{series[0]:,} on {days[0]}, {series[-1]:,} on {days[-1]}; "
+            f"{inventory[created_key]:,} created and {inventory[deleted_key]:,} deleted in the window."
+        )
+        if inventory.get("incompleteReason"):
+            detail += f" Approximate: {inventory['incompleteReason']}."
+        boxes.append(chart_box(
+            title, f"{series[-1]:,}", html.escape(detail),
+            bar_chart(days, [float(value) for value in series], tone, lambda value: f"{value:,.0f}", zero_baseline=False),
+            tone,
+        ))
+    row = "".join(f'<td width="33%" valign="top" style="padding:0 6px">{box}</td>' for box in boxes)
+    return (
+        heading(f"30-day trends ({span})")
+        + '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:4px 0 6px">'
+        + f"<tr>{row}</tr></table>"
+        + paragraph(
+            "Daily cost is the subscription's actual cost per UTC day from Cost Management, including charges not "
+            "tied to a resource; the most recent days can still be incomplete. Resource and resource-group counts "
+            "are taken at the end of each UTC day: current resources are dated by their creation time and resources "
+            "deleted in the window are added back from the Activity Log. Resources removed only as part of a "
+            "resource-group deletion may be missing from earlier days. Hover over a bar for its date and value.",
+            muted=True,
+        )
+    )
+
+
 def callout(body: str, tone: str) -> str:
     background, _, edge = TONES[tone]
     return (
@@ -1581,8 +1735,7 @@ def render_usage_html(
     else:
         table = html_table(headers, rows, "No inventoried resources.", right=(4,) if show_cost else ())
     cost_note = (
-        f" <strong>30d cost shows {COST_UNAVAILABLE_LABEL}</strong>: Cost Management was throttled, so costs "
-        "will follow in an updated email." if cost_pending else
+        "" if cost_pending else
         " 30d cost is the resource-attributed actual cost in the window; USD 0 can mean no cost row."
         if costs is not None else ""
     )
@@ -1625,8 +1778,9 @@ def render_scan_issues_html(scan_issues: list[dict[str, str]] | None) -> str:
     ]
     return callout(
         f'<div style="font-size:15px;font-weight:600;color:{TONES["red"][1]};margin-bottom:6px">'
-        f"Subscriptions not scanned in this run: {len(scan_issues)}</div>"
-        "No report was produced for these subscriptions. Their resources are <strong>not</strong> covered by this email."
+        "This subscription could not be scanned in this run</div>"
+        "No report was produced for it, so its resources are <strong>not</strong> covered this time. "
+        "The error and the action needed are below."
         '<div style="margin-top:10px">'
         + html_table(["Subscription", "Status", "Error message", "Action needed"], rows, "None.")
         + "</div>",
@@ -1693,9 +1847,14 @@ RG_EMPTY = "Empty"
 
 def subscription_resource_groups(client: ArmClient, subscription_id: str) -> list[str]:
     """Names of every resource group in the subscription, including empty ones."""
+    return [group["name"] for group in resource_group_inventory(client, subscription_id)]
+
+
+def resource_group_inventory(client: ArmClient, subscription_id: str) -> list[dict[str, Any]]:
+    """Every resource group as {"name", "createdTime"}; createdTime is an ISO string or None."""
     path = f"/subscriptions/{subscription_id}/resourcegroups"
-    url = f"{ARM}{path}?api-version=2021-04-01"
-    names: list[str] = []
+    url = f"{ARM}{path}?api-version=2021-04-01&$expand=createdTime"
+    groups: list[dict[str, Any]] = []
     visited: set[str] = set()
     while url:
         if url in visited:
@@ -1707,11 +1866,11 @@ def subscription_resource_groups(client: ArmClient, subscription_id: str) -> lis
         for group in result["value"]:
             if not isinstance(group, dict) or not isinstance(group.get("name"), str) or not group["name"]:
                 raise ValueError("Resource group listing returned an invalid resource group")
-            names.append(group["name"])
+            groups.append({"name": group["name"], "createdTime": group.get("createdTime")})
         url = result.get("nextLink")
         if url and not url.startswith(f"{ARM}{path}?"):
             raise RuntimeError("Resource group listing returned an unexpected pagination URL")
-    return names
+    return groups
 
 
 def with_empty_groups(
@@ -1730,6 +1889,259 @@ def with_empty_groups(
         for name in sorted(resource_groups, key=str.casefold) if name.casefold() not in present
     ]
     return groups + empty
+
+
+def parse_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def resource_type_of(resource_id: str) -> str:
+    """ARM resource type of an ID, e.g. Microsoft.Compute/virtualMachines/extensions; empty when it has none."""
+    parts = resource_id.strip("/").split("/")
+    lowered = [part.casefold() for part in parts]
+    if "providers" not in lowered:
+        return ""
+    tail = parts[len(lowered) - lowered[::-1].index("providers"):]
+    if len(tail) < 3:
+        return ""
+    return "/".join([tail[0], *tail[1::2][: (len(tail) - 1) // 2]])
+
+
+def activity_log_events(
+    client: ArmClient, subscription_id: str, start: datetime, end: datetime,
+) -> list[dict[str, Any]]:
+    """Every successful Activity Log (administrative) event in [start, end], across all pages."""
+    stamp = "%Y-%m-%dT%H:%M:%SZ"
+    path = f"/subscriptions/{subscription_id}/providers/Microsoft.Insights/eventtypes/management/values"
+    params: dict[str, str] | None = {
+        "api-version": "2015-04-01",
+        "$filter": f"eventTimestamp ge '{start:{stamp}}' and eventTimestamp le '{end:{stamp}}' and status eq 'Succeeded'",
+        "$select": ACTIVITY_LOG_SELECT,
+    }
+    url: str | None = f"{ARM}{path}"
+    events: list[dict[str, Any]] = []
+    visited: set[str] = set()
+    while url:
+        if url in visited:
+            raise RuntimeError("Activity Log returned a repeated pagination URL")
+        visited.add(url)
+        result = client.request("GET", url, params=params).json()
+        params = None
+        if not isinstance(result, dict) or not isinstance(result.get("value"), list):
+            raise ValueError("Activity Log returned an invalid response")
+        events.extend(event for event in result["value"] if isinstance(event, dict))
+        url = result.get("nextLink")
+        if url and not url.casefold().startswith(f"{ARM}{path}?".casefold()):
+            raise RuntimeError("Activity Log returned an unexpected pagination URL")
+    return events
+
+
+def resource_lifecycle(
+    client: ArmClient, subscription_id: str, start: datetime, end: datetime,
+) -> tuple[dict[str, datetime], dict[str, tuple[str, datetime]], str]:
+    """From the Activity Log, the earliest successful create (``statusCode`` Created) and the latest successful delete
+    per case-folded resource ID in [start, end], plus a reason when some days could not be read."""
+    days: list[tuple[datetime, datetime]] = []
+    cursor = start
+    while cursor < end:
+        days.append((cursor, min(cursor + timedelta(days=1), end)))
+        cursor += timedelta(days=1)
+    created: dict[str, datetime] = {}
+    deleted: dict[str, tuple[str, datetime]] = {}
+    failed: list[str] = []
+    began = time.monotonic()
+    with ThreadPoolExecutor(max_workers=ACTIVITY_LOG_WORKERS) as pool:
+        futures = {pool.submit(activity_log_events, client, subscription_id, a, b): a for a, b in days}
+        for future in as_completed(futures):
+            try:
+                events = future.result()
+            except Exception as exc:
+                LOG.warning(
+                    "Activity Log read failed for %s on %s: %s", subscription_id, futures[future].date(),
+                    type(exc).__name__, exc_info=not isinstance(exc, EXPECTED_ERRORS),
+                )
+                failed.append(futures[future].date().isoformat())
+                continue
+            for event in events:
+                operation = event.get("operationName")
+                operation = str((operation.get("value") if isinstance(operation, dict) else operation) or "").casefold()
+                resource_id = event.get("resourceId")
+                timestamp = parse_timestamp(event.get("eventTimestamp"))
+                if not isinstance(resource_id, str) or not resource_id or timestamp is None:
+                    continue
+                key = resource_id.rstrip("/").casefold()
+                if operation.endswith("/delete"):
+                    if key not in deleted or timestamp > deleted[key][1]:
+                        deleted[key] = (resource_id.rstrip("/"), timestamp)
+                elif operation.endswith("/write"):
+                    properties = event.get("properties")
+                    if isinstance(properties, dict) and properties.get("statusCode") == "Created":
+                        created[key] = min(created.get(key, timestamp), timestamp)
+    LOG.info(
+        "Activity Log for %s: %d creates, %d deletes over %d days in %.0fs",
+        subscription_id, len(created), len(deleted), len(days), time.monotonic() - began,
+    )
+    reason = f"Activity Log unreadable for {len(failed)} day(s): {', '.join(sorted(failed)[:5])}" if failed else ""
+    return created, deleted, reason
+
+
+def daily_existence_counts(
+    spans: list[tuple[datetime | None, datetime | None]], start: datetime, end: datetime,
+) -> list[int]:
+    """Items existing at the end of each UTC day; a span is (created or None if unknown, deleted or None)."""
+    counts: list[int] = []
+    for offset in range((end - start).days):
+        day_end = start + timedelta(days=offset + 1)
+        counts.append(sum(
+            1 for created, removed in spans
+            if (created is None or created < day_end) and (removed is None or removed >= day_end)
+        ))
+    return counts
+
+
+def inventory_trends(
+    subscription_id: str,
+    resources: list[dict[str, Any]],
+    groups: list[dict[str, Any]],
+    created: dict[str, datetime],
+    deleted: dict[str, tuple[str, datetime]],
+    known_types: set[str],
+    start: datetime,
+    end: datetime,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Daily resource and resource-group counts: today's inventory dated by createdTime, plus items deleted since the
+    window started (dated by their Activity Log create event, or assumed to predate the window). An ID that was
+    deleted and later recreated keeps its earlier lifetime. Deleted IDs count only when their type is a known
+    inventory or billed type, which excludes role assignments, deployments and similar. The deleted totals cover
+    only deletions inside the window, although later deletions still count as existing on every day of it."""
+    group_prefix = f"/subscriptions/{subscription_id}/resourcegroups/".casefold()
+    current_resources = {item["id"].rstrip("/").casefold(): parse_timestamp(item.get("createdTime")) for item in resources}
+    current_groups = {
+        group_prefix + group["name"].casefold(): parse_timestamp(group.get("createdTime")) for group in groups
+    }
+    resource_spans: list[tuple[datetime | None, datetime | None]] = [
+        (created_at, None) for created_at in current_resources.values()
+    ]
+    group_spans: list[tuple[datetime | None, datetime | None]] = [
+        (created_at, None) for created_at in current_groups.values()
+    ]
+
+    def earlier_lifetime(
+        key: str, removed: datetime, current: dict[str, datetime | None],
+    ) -> tuple[datetime | None, datetime] | None:
+        # For an ID that exists again today, only the lifetime that ended before its recreation is added; without a
+        # known recreation time the current item already covers every day.
+        if key in current and (current[key] is None or removed >= current[key]):
+            return None
+        began = created.get(key)
+        return (began if began is not None and began < removed else None, removed)
+
+    deleted_resources = deleted_groups = 0
+    for key, (resource_id, removed) in deleted.items():
+        is_group = key.startswith(group_prefix) and "/" not in key[len(group_prefix):]
+        if not is_group and resource_type_of(resource_id).casefold() not in known_types:
+            continue
+        span = earlier_lifetime(key, removed, current_groups if is_group else current_resources)
+        if span is None:
+            continue
+        (group_spans if is_group else resource_spans).append(span)
+        if start <= removed < end:
+            if is_group:
+                deleted_groups += 1
+            else:
+                deleted_resources += 1
+
+    def created_in_window(spans: list[tuple[datetime | None, datetime | None]]) -> int:
+        return sum(1 for created_at, _ in spans if created_at is not None and start <= created_at < end)
+
+    return {
+        "resources": daily_existence_counts(resource_spans, start, end),
+        "resourceGroups": daily_existence_counts(group_spans, start, end),
+        "createdResources": created_in_window(resource_spans),
+        "createdResourceGroups": created_in_window(group_spans),
+        "deletedResources": deleted_resources,
+        "deletedResourceGroups": deleted_groups,
+        "incompleteReason": reason,
+    }
+
+
+def daily_cost_series(rows: list[dict[str, Any]], start: datetime, end: datetime) -> tuple[list[float], str]:
+    """Cost per UTC day of the window (days without a cost row are zero) and the currency."""
+    totals: dict[str, float] = {}
+    currency = "USD"
+    for row in rows:
+        value = str(row.get("UsageDate", "") or "")
+        day = f"{value[:4]}-{value[4:6]}-{value[6:8]}" if value[:8].isdigit() else value[:10]
+        totals[day] = totals.get(day, 0.0) + float(row.get("Cost", 0) or 0)
+        currency = str(row.get("Currency") or currency)
+    days = [(start + timedelta(days=offset)).date().isoformat() for offset in range((end - start).days)]
+    return [round(totals.get(day, 0.0), 2) for day in days], currency
+
+
+def trend_error(exc: Exception) -> str:
+    """Reader-facing reason a trend is unavailable; unexpected errors stay in the job log, not the email."""
+    if isinstance(exc, CostDataUnavailable):
+        return f"{COST_UNAVAILABLE_LABEL} (Cost Management throttled)"
+    if http_status(exc) is not None:
+        return request_error_message(exc)
+    return "could not be retrieved; see the job logs"
+
+
+def collect_trends(
+    client: ArmClient,
+    subscription_id: str,
+    start: datetime,
+    end: datetime,
+    usage: list[dict[str, Any]] | None,
+    rows: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """30-day daily cost, resource-count and resource-group-count series. Best effort: a failed part is reported as
+    unavailable with its reason and never blocks the report."""
+    trends: dict[str, Any] = {
+        "days": [(start + timedelta(days=offset)).date().isoformat() for offset in range((end - start).days)],
+    }
+    try:
+        daily = cached_cost_rows(client, subscription_id, start, end, budget=COST_FIRST_PASS_BUDGET_SECONDS, daily=True)
+        series, currency = daily_cost_series(daily, start, end)
+        trends["cost"] = {"daily": series, "currency": currency, "total": round(sum(series), 2)}
+    except Exception as exc:
+        LOG.warning(
+            "Daily cost trend for %s is unavailable: %s", subscription_id, exc,
+            exc_info=not isinstance(exc, EXPECTED_ERRORS),
+        )
+        trends["cost"] = {"error": trend_error(exc)}
+    try:
+        resources = subscription_resources(client, subscription_id) if usage is None else [
+            {"id": item["resource_id"], "type": item["resource_type"], "createdTime": item.get("created_time")}
+            for item in usage
+        ]
+        groups = resource_group_inventory(client, subscription_id)
+        known_types = {item["type"].casefold() for item in resources} | {
+            str(row.get("ResourceType") or "").casefold() for row in rows or []
+        }
+        known_types.discard("")
+        # Read deletions up to now, not just the window end: a resource deleted since midnight is missing from the
+        # current inventory but still existed on every day of the window.
+        created, deleted, reason = resource_lifecycle(
+            client, subscription_id, start, max(end, datetime.now(timezone.utc)),
+        )
+        trends["inventory"] = inventory_trends(
+            subscription_id, resources, groups, created, deleted, known_types, start, end, reason,
+        )
+    except Exception as exc:
+        LOG.warning(
+            "Resource count trend for %s is unavailable: %s", subscription_id, exc,
+            exc_info=not isinstance(exc, EXPECTED_ERRORS),
+        )
+        trends["inventory"] = {"error": trend_error(exc)}
+    return trends
 
 
 def resource_group_link(group: dict[str, Any]) -> str:
@@ -1819,15 +2231,15 @@ def render_html(
     findings: list[Finding], start: datetime, end: datetime, threshold: float,
     subscription: SubscriptionConfig | None = None,
     usage: list[dict[str, Any]] | None = None,
-    scan_issues: list[dict[str, str]] | None = None,
     usage_max_rows: int | None = None,
     full_report_url: str | None = None,
     costs: dict[str, float] | None = None,
     cost_pending: str = "",
     resource_groups: list[str] | None = None,
+    trends: dict[str, Any] | None = None,
 ) -> str:
     """Render the report. ``cost_pending`` (a reason) renders a report classified from usage alone, with costs
-    shown as HTTP 429 and every resource in scope (the cost threshold cannot be applied); costs follow later."""
+    shown as HTTP 429 and every resource in scope (the cost threshold cannot be applied). No follow-up is sent."""
     def in_scope(item: Finding) -> bool:
         return bool(cost_pending) or meets_cost_threshold(item.cost, threshold)
 
@@ -1867,14 +2279,10 @@ def render_html(
     ]
     if cost_pending:
         tiles[1:3] = [
-            (
-                str(len(idle_findings)), "Idle candidates",
-                f"From usage alone; 30-day cost unavailable ({COST_UNAVAILABLE_LABEL})", "amber",
-            ),
+            (str(len(idle_findings)), "Idle candidates", "Usage only", "amber"),
             (
                 str(len(unknown_findings)), "Needs review",
-                (f"{review_breakdown}; " if review_breakdown else "")
-                + f"30-day cost unavailable ({COST_UNAVAILABLE_LABEL})",
+                f"{review_breakdown}; usage only" if review_breakdown else "Usage only",
                 "gray",
             ),
         ]
@@ -1891,13 +2299,17 @@ def render_html(
         tiles.insert(0, (str(len(groups)), "Resource groups", f"Current: {group_breakdown}", "blue"))
     elif resource_groups is not None:
         tiles.insert(0, (str(len(resource_groups)), "Resource groups", "Current count", "blue"))
-    if scan_issues:
-        tiles.append((str(len(scan_issues)), "Subscriptions not scanned", "See the warning below", "red"))
-    elif usage is not None:
+    if usage is not None:
         active = sum(past_day_activity(item, end) == "Active" for item in usage)
         tiles.append((str(len(usage)), "Resources inventoried", f"{active} with calls on {day} UTC", "blue"))
     else:
         tiles.append((str(len(findings)), "Resources over threshold", threshold_text, "blue"))
+    trend_cost = (trends or {}).get("cost") or {}
+    if "total" in trend_cost:
+        tiles.insert(0, (
+            f"{html.escape(trend_cost['currency'])} {trend_cost['total']:,.0f}", "Subscription cost",
+            f"All charges, last {len(trend_cost['daily'])} days", "blue",
+        ))
 
     takeaways: list[str] = []
     if groups is not None:
@@ -1920,11 +2332,8 @@ def render_html(
         )
     if cost_pending:
         takeaways.append(
-            f"<strong>Cost data is pending.</strong> Cost Management was throttled ({COST_UNAVAILABLE_LABEL}). "
             f"<strong>{len(idle_findings)} idle candidate(s)</strong> and <strong>{len(unknown_findings)} "
-            "resource(s) needing review</strong> were found from usage alone, across all resources because the cost "
-            f"threshold cannot be applied; their 30-day cost shows {COST_UNAVAILABLE_LABEL}. An "
-            "<strong>updated email</strong> with costs follows for this subscription once cost data is available."
+            "resource(s) needing review</strong>, based on usage only."
         )
     elif idle_findings:
         largest = ", ".join(
@@ -1945,25 +2354,23 @@ def render_html(
             f"longer exists; {ZERO_USAGE_INCOMPLETE} means usage read zero but some days had no data; Unknown means "
             "usage could not be measured."
         )
-    if scan_issues:
-        takeaways.append(f"<strong>{len(scan_issues)} subscription(s) were not scanned</strong>; see the warning below.")
 
     summary = (
         heading("Summary", 2)
-        + kpi_tiles(tiles)
-        + bullet_list(takeaways)
-        + render_scan_issues_html(scan_issues)
-        + (render_idle_resource_groups_html(groups, end) if groups is not None else "")
         + (
             callout(
-                "<strong>Idle candidates and costs are pending.</strong> Cost Management throttled this run "
-                f"({html.escape(cost_pending)}). The job keeps retrying and sends an updated email for this "
-                "subscription with the cost-based sections when cost data becomes available.",
+                f"<strong>Costs unavailable ({COST_UNAVAILABLE_LABEL}).</strong> Cost Management throttled this run "
+                "(tenant-wide query quota), so this report has no costs. Idle candidates and needs-review items are "
+                "based on usage only, across all resources. Costs return in the next scheduled report.",
                 "amber",
             ) if cost_pending else ""
         )
+        + kpi_tiles(tiles)
+        + render_trends_html(trends)
+        + bullet_list(takeaways)
+        + (render_idle_resource_groups_html(groups, end) if groups is not None else "")
         + heading(
-            f"Idle candidates: {len(idle_findings)} (30-day cost unavailable, {COST_UNAVAILABLE_LABEL})"
+            f"Idle candidates: {len(idle_findings)} (usage only)"
             if cost_pending else f"Idle candidates by 30-day cost: {len(idle_findings)}"
         )
         + callout(IDLE_CANDIDATE_REMINDER, "amber")
@@ -2168,6 +2575,30 @@ class DeliveryLedger:
         except Exception as exc:
             LOG.warning("Delivery ledger write failed for %s (%s)", key, type(exc).__name__)
 
+    def next_attempt(self) -> int:
+        """Count this attempt of the execution (1 = first). Returns 0 when unknown (ledger disabled or failing)."""
+        if not self.enabled:
+            return 0
+        name = f"{DELIVERY_PREFIX}/{self._execution}/attempts.json"
+        try:
+            with BlobServiceClient(self._url, credential=self._credential) as service:
+                blob = service.get_blob_client(self._container, name)
+                try:
+                    document = json.loads(blob.download_blob().readall())
+                    previous = int(document.get("count", 0)) if isinstance(document, dict) else 0
+                except ResourceNotFoundError:
+                    previous = 0
+                attempt = previous + 1
+                blob.upload_blob(
+                    json.dumps({"count": attempt, "recordedAt": datetime.now(timezone.utc).isoformat()}).encode("utf-8"),
+                    overwrite=True,
+                    content_settings=ContentSettings(content_type="application/json"),
+                )
+            return attempt
+        except Exception as exc:
+            LOG.warning("Attempt counter unavailable (%s); treating this attempt as the last", type(exc).__name__)
+            return 0
+
 
 def deliver_email(ledger: DeliveryLedger, key: str, trigger: str, payload: dict[str, Any]) -> None:
     try:
@@ -2307,7 +2738,7 @@ def complete_with_cost(
     usage: list[dict[str, Any]] | None,
     rows: list[dict[str, Any]],
 ) -> list[Finding]:
-    """Add cost-based findings and repository references to usage collected while cost data was pending."""
+    """Add cost-based findings and repository references to usage collected before cost data was available."""
     if usage is not None:
         attach_repository_references(usage, searcher, resource_costs(rows), subscription.id)
     return scan_subscription(client, subscription.id, start, end, threshold, usage, rows)
@@ -2322,16 +2753,15 @@ def deliver_subscription_report(
     end: datetime,
     threshold: float,
     run_id: str,
-    scan_issues: list[dict[str, str]] | None = None,
     ledger: DeliveryLedger | None = None,
     costs: dict[str, float] | None = None,
     cost_pending: str = "",
-    cost_update: bool = False,
     resource_groups: list[str] | None = None,
+    trends: dict[str, Any] | None = None,
 ) -> None:
     report_html = render_html(
-        findings, start, end, threshold, subscription, usage, scan_issues, costs=costs, cost_pending=cost_pending,
-        resource_groups=resource_groups,
+        findings, start, end, threshold, subscription, usage, costs=costs, cost_pending=cost_pending,
+        resource_groups=resource_groups, trends=trends,
     )
     report_json = json.dumps(
         {
@@ -2339,7 +2769,7 @@ def deliver_subscription_report(
             "subscriptionId": subscription.id,
             "subscriptionName": subscription.name,
             "costThresholdUsd": threshold,
-            "costStatus": "pending" if cost_pending else ("updated" if cost_update else "complete"),
+            "costStatus": "unavailable" if cost_pending else "complete",
             "costPendingReason": cost_pending,
             "start": start.isoformat(),
             "end": end.isoformat(),
@@ -2353,7 +2783,7 @@ def deliver_subscription_report(
                 else len(summarize_resource_groups(usage, end)) if usage is not None else None
             ),
             "usage": usage,
-            "scanIssues": scan_issues or [],
+            "trends": trends,
         },
         indent=2,
     )
@@ -2373,30 +2803,23 @@ def deliver_subscription_report(
     )
     trigger = env("LOGIC_APP_TRIGGER_URL")
     email_html = report_html if usage is None or len(usage) <= EMAIL_USAGE_MAX_ROWS else render_html(
-        findings, start, end, threshold, subscription, usage, scan_issues,
+        findings, start, end, threshold, subscription, usage,
         usage_max_rows=EMAIL_USAGE_MAX_ROWS, full_report_url=urls.get("html"),
-        costs=costs, cost_pending=cost_pending, resource_groups=resource_groups,
+        costs=costs, cost_pending=cost_pending, resource_groups=resource_groups, trends=trends,
     )
     idle_count = sum(item.classification == "Idle candidate" for item in findings)
     review_count = sum(item.classification in REVIEW_CLASSIFICATIONS for item in findings)
     if cost_pending:
-        outcome = (
-            f"{idle_count} idle candidates, {review_count} need review "
-            f"(cost data pending, {COST_UNAVAILABLE_LABEL}; an updated email with costs follows)"
-        )
+        outcome = f"{idle_count} idle candidates, {review_count} need review (costs unavailable: {COST_UNAVAILABLE_LABEL})"
     else:
         outcome = f"{idle_count} idle candidates, {review_count} need review"
     deliver_email(
         ledger or DeliveryLedger(None, None, "", None),
-        f"{subscription.id}-with-cost" if cost_update else subscription.id,
+        subscription.id,
         trigger,
         {
             "to": subscription.email_to,
-            "subject": (
-                ("[Updated with cost] " if cost_update else "")
-                + f"RAI cost monitor [{subscription.name} / {subscription.id}]: {outcome}"
-                + (f"; {len(scan_issues)} subscription(s) not scanned" if scan_issues else "")
-            ),
+            "subject": f"RAI cost monitor [{subscription.name} / {subscription.id}]: {outcome}",
             "html": email_html,
             "runId": run_id,
             "reportUrls": urls,
@@ -2483,8 +2906,15 @@ def scan_issue(subscription: SubscriptionConfig, exc: Exception) -> dict[str, st
     return issue
 
 
-def scan_issue_delivery_key(recipients: str) -> str:
-    return "scan-issues-" + hashlib.sha256(recipients.encode("utf-8")).hexdigest()[:16]
+def scan_issue_delivery_key(subscription_id: str) -> str:
+    return f"{subscription_id}-not-scanned"
+
+
+def job_retry_limit() -> int:
+    value = os.getenv("JOB_RETRY_LIMIT", "0").strip()
+    if not value.isdigit():
+        raise ValueError("JOB_RETRY_LIMIT must be a nonnegative integer")
+    return int(value)
 
 
 def send_scan_issue_reports(
@@ -2494,38 +2924,55 @@ def send_scan_issue_reports(
     end: datetime,
     prefix: str,
     ledger: DeliveryLedger | None = None,
+    final_attempt: bool = True,
 ) -> None:
-    """When no subscription could be scanned, still email the affected recipients the reasons."""
+    """Email each subscription that could not be scanned its own notice, sent only to that subscription's recipients.
+
+    Configuration gaps (SKIP_STATUSES) never cause a retry, so they are always sent. A Failed subscription makes ACA
+    retry the execution, so its notice waits for the final attempt: a retry that succeeds sends the report instead.
+    """
     ledger = ledger or DeliveryLedger(None, None, "", None)
-    recipients = {subscription.id: subscription.email_to for subscription in subscriptions}
-    grouped: dict[str, list[dict[str, str]]] = {}
-    for issue in scan_issues:
-        grouped.setdefault(recipients[issue["subscription_id"]], []).append(issue)
+    by_id = {subscription.id: subscription for subscription in subscriptions}
     trigger = env("LOGIC_APP_TRIGGER_URL")
-    for index, (to, issues) in enumerate(grouped.items()):
-        key = scan_issue_delivery_key(str(to))
+    unconfirmed: list[str] = []
+    for issue in scan_issues:
+        subscription = by_id[issue["subscription_id"]]
+        if issue["status"] not in SKIP_STATUSES and not final_attempt:
+            LOG.info(
+                "Not-scanned notice for %s deferred: the job will retry, and it is sent only if the last attempt "
+                "also fails", subscription.id,
+            )
+            continue
+        key = scan_issue_delivery_key(subscription.id)
         state = ledger.state(key)
         if state == DELIVERY_SENT:
-            LOG.info("Scan-issue email to %s was already sent in this execution; not resending", to)
+            LOG.info("Not-scanned notice for %s was already sent in this execution; not resending", subscription.id)
             continue
         if state == DELIVERY_UNCONFIRMED:
-            raise EmailUnconfirmed(
-                f"An earlier attempt could not confirm the scan-issue email to {to}; not resending to avoid a "
-                "duplicate. Check the Logic App run history."
-            )
+            unconfirmed.append(subscription.id)
+            continue
         body = email_page(
-            "Cost and idle-resource report",
-            [f"{start.date()} to {(end - timedelta(days=1)).date()} UTC"],
-            heading("Summary", 2)
-            + paragraph("<strong>No configured subscription could be scanned in this run.</strong>")
-            + render_scan_issues_html(issues),
+            "Subscription not scanned",
+            [
+                f"{html.escape(subscription.name)} ({subscription_link(subscription.id, '#ffffff')})",
+                f"{start.date()} to {(end - timedelta(days=1)).date()} UTC",
+            ],
+            heading("Summary", 2) + render_scan_issues_html([issue]),
         )
         deliver_email(ledger, key, trigger, {
-            "to": to,
-            "subject": f"RAI cost monitor: {len(issues)} subscription(s) not scanned",
+            "to": subscription.email_to,
+            "subject": (
+                f"RAI cost monitor [{subscription.name} / {subscription.id}]: not scanned "
+                f"({issue['status'].removeprefix('Skipped: ')})"
+            ),
             "html": body,
-            "runId": f"{prefix}/scan-issues/{index}",
+            "runId": f"{prefix}/{subscription.id}/not-scanned",
         })
+    if unconfirmed:
+        raise EmailUnconfirmed(
+            "An earlier attempt could not confirm the not-scanned notice for "
+            f"{', '.join(unconfirmed)}; not resending to avoid a duplicate. Check the Logic App run history."
+        )
 
 
 def main() -> None:
@@ -2539,6 +2986,7 @@ def main() -> None:
     if not math.isfinite(threshold) or threshold < 0:
         raise ValueError("COST_THRESHOLD_USD must be a finite nonnegative number")
     cost_cache_hours()
+    retry_limit = job_retry_limit()
     now = datetime.now(timezone.utc)
     end = now.replace(hour=0, minute=0, second=0, microsecond=0)
     start = end - timedelta(days=30)
@@ -2552,8 +3000,6 @@ def main() -> None:
     )
     failures: list[str] = []
     scan_issues: list[dict[str, str]] = []
-    delivered = False
-    delivered_earlier = False
 
     def record_issue(subscription: SubscriptionConfig, exc: Exception) -> None:
         issue = scan_issue(subscription, exc)
@@ -2574,10 +3020,16 @@ def main() -> None:
     def subscription_threshold(subscription: SubscriptionConfig) -> float:
         return subscription.cost_threshold_usd if subscription.cost_threshold_usd is not None else threshold
 
+    attempt = ledger.next_attempt()
+    # Unknown attempt numbers (local runs, ledger unavailable) count as final, so a notice is never lost.
+    final_attempt = attempt == 0 or attempt > retry_limit
+    if attempt:
+        LOG.info("Execution attempt %d of %d", attempt, retry_limit + 1)
+
     try:
-        # Phase 1: one cost query per subscription up front (cached for COST_CACHE_HOURS). Permission problems are
-        # found before any email is sent, so emails can list them. Throttling (HTTP 429) is not a blocker: after
-        # COST_FIRST_PASS_BUDGET_SECONDS the subscription is reported without cost and completed in phase 3.
+        # Phase 1: one cost query per subscription up front (cached for COST_CACHE_HOURS), which also finds
+        # permission problems before scanning. Throttling (HTTP 429) is not a blocker: after
+        # COST_FIRST_PASS_BUDGET_SECONDS the subscription is reported with its costs marked HTTP 429.
         cost_data: dict[str, list[dict[str, Any]] | None] = {}
         active: list[SubscriptionConfig] = []
         for subscription in config.subscriptions:
@@ -2587,7 +3039,6 @@ def main() -> None:
                     "Subscription %s was already emailed by an earlier attempt of this execution; skipping",
                     subscription.id,
                 )
-                delivered_earlier = True
                 continue
             if state == DELIVERY_UNCONFIRMED:
                 LOG.error(
@@ -2595,7 +3046,6 @@ def main() -> None:
                     "resending to avoid a duplicate. Check the Logic App run history and resend manually if needed.",
                     subscription.id,
                 )
-                delivered_earlier = True
                 failures.append(subscription.id)
                 continue
             try:
@@ -2603,7 +3053,10 @@ def main() -> None:
                     client, subscription.id, start, end, budget=COST_FIRST_PASS_BUDGET_SECONDS,
                 )
             except CostDataUnavailable as exc:
-                LOG.warning("Cost data for %s is pending; it will be reported without cost first: %s", subscription.id, exc)
+                LOG.warning(
+                    "Cost data for %s is unavailable (HTTP 429); it will be reported with costs marked HTTP 429: %s",
+                    subscription.id, exc,
+                )
                 cost_data[subscription.id] = None
             except Exception as exc:
                 record_issue(subscription, exc)
@@ -2611,7 +3064,6 @@ def main() -> None:
             active.append(subscription)
 
         # Phase 2: scan and email each subscription as soon as it is ready, with or without cost.
-        pending: list[tuple[SubscriptionConfig, list[dict[str, Any]] | None, list[str] | None]] = []
         for subscription in active:
             scan_threshold = subscription_threshold(subscription)
             rows = cost_data[subscription.id]
@@ -2627,9 +3079,14 @@ def main() -> None:
                         if config.usage_enabled else None
                     )
                     try:
-                        # The usage scan may have outlasted the cooldown; try once more before sending.
+                        # The usage scan may have outlasted the cooldown; try once more before sending. This is
+                        # best effort: any failure keeps the costs marked HTTP 429 rather than failing the subscription.
                         rows = cached_cost_rows(client, subscription.id, start, end, budget=COST_FIRST_PASS_BUDGET_SECONDS)
-                    except CostDataUnavailable:
+                    except Exception as exc:
+                        LOG.warning(
+                            "Cost data for %s is still unavailable after its scan (%s); sending it with costs marked "
+                            "HTTP 429", subscription.id, exc, exc_info=not isinstance(exc, EXPECTED_ERRORS),
+                        )
                         rows = None
                     if rows is not None:
                         findings = complete_with_cost(
@@ -2650,51 +3107,31 @@ def main() -> None:
                 # Only the resource-group count and empty groups depend on this; never block the report.
                 LOG.warning("Resource group listing failed for %s (%s)", subscription.id, type(exc).__name__)
                 resource_groups = None
+            # Charts only; collect_trends reports its own failures as unavailable and never raises.
+            trends = collect_trends(client, subscription.id, start, end, usage, rows)
             try:
                 deliver_subscription_report(
                     credential, subscription, findings, usage, start, end, scan_threshold,
-                    f"{prefix}/{subscription.id}", scan_issues, ledger,
+                    f"{prefix}/{subscription.id}", ledger,
                     costs=resource_costs(rows) if rows is not None else None,
                     cost_pending="" if rows is not None else "HTTP 429, tenant-wide query quota",
                     resource_groups=resource_groups,
+                    trends=trends,
                 )
-                delivered = True
             except Exception as exc:
                 LOG.error(
                     "Subscription %s failed: %s", subscription.id, exc,
                     exc_info=not isinstance(exc, EXPECTED_ERRORS),
                 )
                 failures.append(subscription.id)
-                continue
-            if rows is None:
-                pending.append((subscription, usage, resource_groups))
 
-        # Phase 3: wait out the throttle and send an updated email with costs for each pending subscription.
-        for subscription, usage, resource_groups in pending:
-            scan_threshold = subscription_threshold(subscription)
+        # Each subscription's report covers only that subscription. A subscription that could not be scanned gets its
+        # own notice, sent to its own recipients, instead of appearing in other subscriptions' reports.
+        if scan_issues:
             try:
-                rows = cached_cost_rows(client, subscription.id, start, end)
-                findings = complete_with_cost(client, subscription, start, end, scan_threshold, searcher, usage, rows)
-                deliver_subscription_report(
-                    credential, subscription, findings, usage, start, end, scan_threshold,
-                    f"{prefix}/{subscription.id}/with-cost", scan_issues, ledger,
-                    costs=resource_costs(rows), cost_update=True, resource_groups=resource_groups,
+                send_scan_issue_reports(
+                    config.subscriptions, scan_issues, start, end, prefix, ledger, final_attempt=final_attempt,
                 )
-            except CostDataUnavailable as exc:
-                # The usage-only report was delivered; failing would make ACA retry and resend it.
-                LOG.error(
-                    "Cost data for %s is still unavailable after waiting %.0f s; the report was sent without cost. %s",
-                    subscription.id, COST_RETRY_BUDGET_SECONDS, exc,
-                )
-            except Exception as exc:
-                LOG.error(
-                    "Cost follow-up for %s failed: %s", subscription.id, exc,
-                    exc_info=not isinstance(exc, EXPECTED_ERRORS),
-                )
-                failures.append(f"{subscription.id} (cost follow-up)")
-        if scan_issues and not delivered and not failures and not delivered_earlier:
-            try:
-                send_scan_issue_reports(config.subscriptions, scan_issues, start, end, prefix, ledger)
             except Exception as exc:
                 LOG.error(
                     "Scan-issue notification failed: %s", exc, exc_info=not isinstance(exc, EXPECTED_ERRORS),

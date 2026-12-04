@@ -29,11 +29,14 @@ def inline(monkeypatch, **changes):
 def test_bundled_defaults_use_exact_subscriptions_repositories_and_recipients(monkeypatch):
     monkeypatch.setenv("EMAIL_TO", "owner@example.com")
     config = load_config()
-    assert [sub.id for sub in config.subscriptions] == [SUB1, SUB2, SUB3, SUB4]
+    assert [sub.id for sub in config.subscriptions] == [SUB2, SUB3, SUB4, SUB1]
     assert [sub.name for sub in config.subscriptions] == [
-        "OpenAI RAI Dev", "Kensho", "Cognitive Services Anomaly Finder API", "RAI AI Integrity Dev",
+        "Kensho", "Cognitive Services Anomaly Finder API", "RAI AI Integrity Dev", "OpenAI RAI Dev",
     ]
-    assert all(sub.email_to == "coreairaifte@microsoft.com;suxi@microsoft.com" for sub in config.subscriptions)
+    assert all(
+        sub.email_to == "coreairaifte@microsoft.com;suxi@microsoft.com;rai-team@service.microsoft.com"
+        for sub in config.subscriptions
+    )
     assert config.repositories == (
         "https://dev.azure.com/msazure/Cognitive%20Services/_git/Service-ContentModerator-vnext",
         REPO,

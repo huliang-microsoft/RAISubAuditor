@@ -1,17 +1,13 @@
 {
   "email_to": [
     "coreairaifte@microsoft.com",
-    "suxi@microsoft.com"
+    "suxi@microsoft.com",
+    "rai-team@service.microsoft.com"
   ],
   "monitor_owners": [
     "coreairaifte@microsoft.com"
   ],
   "subscriptions": [
-    {
-      "id": "c920e969-c175-44e3-a64b-d3009bafe279",
-      "name": "OpenAI RAI Dev",
-      "cost_threshold_usd": 0
-    },
     {
       "id": "f92fab0a-38b9-44ed-b800-2ed55fa1b9d9",
       "name": "Kensho",
@@ -25,6 +21,11 @@
     {
       "id": "c09db252-0fb9-4669-bada-906e110ddd9b",
       "name": "RAI AI Integrity Dev",
+      "cost_threshold_usd": 0
+    },
+    {
+      "id": "c920e969-c175-44e3-a64b-d3009bafe279",
+      "name": "OpenAI RAI Dev",
       "cost_threshold_usd": 0
     }
   ],

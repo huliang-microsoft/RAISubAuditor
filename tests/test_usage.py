@@ -319,7 +319,9 @@ def test_main_attempts_other_subscriptions_but_fails_job_when_one_fails(monkeypa
     with pytest.raises(RuntimeError, match=SUB1):
         monitor.main()
     assert costs.call_count == 2
-    assert SUB2 in send.call_args.args[1]["subject"]
+    subjects = [call.args[1]["subject"] for call in send.call_args_list]
+    assert any(SUB2 in subject and "not scanned" not in subject for subject in subjects)
+    assert any(SUB1 in subject and "not scanned" in subject for subject in subjects) == (failure_stage != "email")
     assert upload.call_count == (2 if failure_stage == "email" else 1)
 
 
@@ -830,31 +832,42 @@ def test_invalid_cost_cache_hours_rejected(monkeypatch, value):
         monitor.cost_cache_hours()
 
 
-def test_cost_query_waits_out_long_tenant_cooldowns():
-    assert monitor.COST_RETRY_BUDGET_SECONDS >= 3600
+def test_job_cost_queries_wait_at_most_the_first_pass_budget(monkeypatch):
+    costs, _, _, _ = configure_multi_main(monkeypatch)
+    costs.side_effect = [_throttled(), [], _throttled()]
+    monitor.main()
+    assert {call.kwargs["budget"] for call in costs.call_args_list} == {monitor.COST_FIRST_PASS_BUDGET_SECONDS}
+    assert monitor.COST_FIRST_PASS_BUDGET_SECONDS == 300
 
 
 def _throttled():
     return monitor.CostDataUnavailable("Cost Management throttled (HTTP 429): required wait 1800s")
 
 
-def test_throttled_cost_sends_usage_report_first_then_updated_cost_report(monkeypatch):
+def test_throttled_cost_sends_one_report_with_http_429_costs_and_no_follow_up(monkeypatch):
     costs, upload, send, usage = configure_multi_main(monkeypatch)
-    row = {"ResourceId": RESOURCE_ID, "ResourceType": "unsupported/type", "ResourceGroupName": "rg", "Cost": 150}
-    # Phase 1: SUB1 throttled, SUB2 fine; phase 2 retry for SUB1 still throttled; phase 3 SUB1 succeeds.
-    costs.side_effect = [_throttled(), [], _throttled(), [row]]
+    # Phase 1: SUB1 throttled, SUB2 fine; the retry after SUB1's scan is still throttled. Nothing else is queried.
+    costs.side_effect = [_throttled(), [], _throttled()]
     monitor.main()
+    assert costs.call_count == 3
     subjects = [call.args[1]["subject"] for call in send.call_args_list]
-    assert len(subjects) == 3
-    assert SUB1 in subjects[0] and "cost data pending" in subjects[0]
-    assert SUB2 in subjects[1] and "pending" not in subjects[1] and "[Updated with cost]" not in subjects[1]
-    assert subjects[2].startswith("[Updated with cost] ") and SUB1 in subjects[2] and "1 need review" in subjects[2]
-    pending_html = send.call_args_list[0].args[1]["html"]
-    assert "Cost data is pending" in pending_html and "Idle candidates and costs are pending" in pending_html
-    assert "Idle candidates: 0 (30-day cost unavailable, HTTP 429)" in pending_html
-    assert send.call_args_list[2].args[1]["runId"].endswith(f"{SUB1}/with-cost")
+    assert len(subjects) == 2
+    assert SUB1 in subjects[0] and "(costs unavailable: HTTP 429)" in subjects[0]
+    assert SUB2 in subjects[1] and "unavailable" not in subjects[1]
+    assert not any("Updated" in subject or "follows" in subject for subject in subjects)
+    html_text = send.call_args_list[0].args[1]["html"]
+    summary = html_text.split("Appendix: details")[0]
+    callout_text = (
+        "Costs unavailable (HTTP 429).</strong> Cost Management throttled this run (tenant-wide query quota), so "
+        "this report has no costs. Idle candidates and needs-review items are based on usage only, across all "
+        "resources. Costs return in the next scheduled report."
+    )
+    assert html_text.count(callout_text) == 1
+    assert summary.index(callout_text) < summary.index(">Idle candidates</div>")
+    assert "pending" not in html_text.casefold() and "updated email" not in html_text
+    assert "Idle candidates: 0 (usage only)" in html_text
     reports = [json.loads(call.args[-1]["json"][0]) for call in upload.call_args_list]
-    assert [r["costStatus"] for r in reports] == ["pending", "complete", "updated"]
+    assert [r["costStatus"] for r in reports] == ["unavailable", "complete"]
     assert usage.call_args_list[0].kwargs["search_repositories"] is False
 
 
@@ -863,25 +876,7 @@ def test_cost_available_after_usage_scan_sends_single_full_report(monkeypatch):
     costs.side_effect = [_throttled(), [], [], ]
     monitor.main()
     subjects = [call.args[1]["subject"] for call in send.call_args_list]
-    assert len(subjects) == 2 and not any("pending" in s or "Updated" in s for s in subjects)
-
-
-def test_cost_still_throttled_after_waiting_does_not_fail_or_resend(monkeypatch, caplog):
-    costs, _, send, _ = configure_multi_main(monkeypatch)
-    costs.side_effect = [_throttled(), [], _throttled(), _throttled()]
-    monitor.main()
-    assert send.call_count == 2
-    assert "still unavailable after waiting" in caplog.text
-
-
-def test_cost_follow_up_uses_its_own_delivery_record(monkeypatch):
-    costs, _, send, _ = configure_multi_main(monkeypatch)
-    costs.side_effect = [_throttled(), [], _throttled(), []]
-    keys = []
-    original = monitor.deliver_email
-    monkeypatch.setattr(monitor, "deliver_email", lambda ledger, key, trigger, payload: (keys.append(key), original(ledger, key, trigger, payload)))
-    monitor.main()
-    assert keys == [SUB1, SUB2, f"{SUB1}-with-cost"]
+    assert len(subjects) == 2 and not any("unavailable" in s or "Updated" in s for s in subjects)
 
 
 def test_usage_table_shows_cost_column_or_pending():
@@ -897,7 +892,8 @@ def test_usage_table_shows_cost_column_or_pending():
     with_cost = render_usage_html([item], costs={RESOURCE_ID.casefold(): 42.5})
     assert "<th" in with_cost and "30d cost" in with_cost and "42.50" in with_cost
     pending = render_usage_html([item], cost_pending=True)
-    assert "30d cost" in pending and ">HTTP 429<" in pending and "30d cost shows HTTP 429" in pending
+    assert "30d cost" in pending and ">HTTP 429<" in pending
+    assert "Cost Management" not in pending  # explained once, in the summary callout
     assert "30d cost" not in render_usage_html([item])
 
 
@@ -1046,17 +1042,18 @@ def test_pending_cost_report_counts_and_lists_findings_with_http_429_costs(monke
         "resource_type": "unsupported/type", "status": "Unavailable", "unavailable_reason": "not_tracked",
         "signal": "none", "metrics": {}, "required_metrics": [], "evidence": "none", "sources": sources(),
     }]
-    # SUB1 throttled in phase 1 and on the retry after its scan; SUB2 fine; SUB1 still throttled in phase 3.
-    costs.side_effect = [_throttled(), [], _throttled(), _throttled()]
+    # SUB1 throttled in phase 1 and on the retry after its scan; SUB2 fine.
+    costs.side_effect = [_throttled(), [], _throttled()]
     enrich = Mock()
     monkeypatch.setattr(monitor, "enrich_activity_history", enrich)
     monitor.main()
     payload = send.call_args_list[0].args[1]
-    assert "1 idle candidates, 1 need review (cost data pending, HTTP 429" in payload["subject"]
+    assert payload["subject"].endswith(": 1 idle candidates, 1 need review (costs unavailable: HTTP 429)")
     html_text = payload["html"]
-    assert ">1</div>" in html_text and "From usage alone; 30-day cost unavailable (HTTP 429)" in html_text
-    assert "Idle candidates and costs are pending.</strong> Cost Management throttled this run" in html_text
-    assert "Idle candidates: 1 (30-day cost unavailable, HTTP 429)" in html_text
+    assert ">1</div>" in html_text and ">Usage only</div>" in html_text
+    assert "Costs unavailable (HTTP 429).</strong> Cost Management throttled this run" in html_text
+    assert "<strong>1 idle candidate(s)</strong> and <strong>1 resource(s) needing review</strong>, based on usage only." in html_text
+    assert "Idle candidates: 1 (usage only)" in html_text
     assert ">idle1</a>" in html_text and ">nic1</a>" in html_text
     assert html_text.count(">HTTP 429<") >= 4
     assert "USD 0.00" not in html_text
@@ -1078,3 +1075,16 @@ def test_pending_needs_review_table_is_capped_in_email():
     )
     review = text[text.index("Needs review: 5"):]
     assert "Showing the first 2 of 5 resources" in review and ">r1</a>" in review and ">r2</a>" not in review
+
+
+def test_cost_retry_after_scan_failing_for_any_reason_still_sends_report(monkeypatch, caplog):
+    costs, _, send, _ = configure_multi_main(monkeypatch)
+    timeout = RuntimeError("ARM retry time budget exhausted: ReadTimeout; required wait 303.3s")
+    # SUB1 throttled up front; SUB2 fine; SUB1's retry after its scan times out.
+    costs.side_effect = [_throttled(), [], timeout]
+    monitor.main()
+    subjects = [call.args[1]["subject"] for call in send.call_args_list]
+    assert len(subjects) == 2
+    assert SUB1 in subjects[0] and "costs unavailable: HTTP 429" in subjects[0]
+    assert SUB2 in subjects[1] and "not scanned" not in subjects[1]
+    assert "still unavailable after its scan" in caplog.text

@@ -104,9 +104,11 @@ Invoke-AzCli deployment group create --resource-group $ResourceGroup --template-
 $callback = Invoke-AzCli rest --method post --uri "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Logic/workflows/$workflow/triggers/receive_report/listCallbackUrl?api-version=2019-05-01" --query value --output tsv
 
 $existing = az containerapp job show --resource-group $ResourceGroup --name $job --query name --output tsv 2>$null
+# One value for ACA's retry limit and the job's JOB_RETRY_LIMIT: the job defers "Failed" notices to its last attempt.
+$replicaRetryLimit = 2
 if (-not $existing) {
     if ($UpdateOnly) { throw 'UpdateOnly requires an existing job' }
-    Invoke-AzCli containerapp job create --resource-group $ResourceGroup --name $job --environment $environment --trigger-type Schedule --cron-expression '0 15 * * 1' --replica-timeout 21600 --replica-retry-limit 2 --parallelism 1 --replica-completion-count 1 --image "$acr.azurecr.io/rai-devsub-monitor:$ImageTag" --registry-server "$acr.azurecr.io" --mi-user-assigned $identityId --registry-identity $identityId --cpu 0.5 --memory 1Gi --output none
+    Invoke-AzCli containerapp job create --resource-group $ResourceGroup --name $job --environment $environment --trigger-type Schedule --cron-expression '0 15 * * 1' --replica-timeout 21600 --replica-retry-limit $replicaRetryLimit --parallelism 1 --replica-completion-count 1 --image "$acr.azurecr.io/rai-devsub-monitor:$ImageTag" --registry-server "$acr.azurecr.io" --mi-user-assigned $identityId --registry-identity $identityId --cpu 0.5 --memory 1Gi --output none
 }
 
 # Use ARM JSON rather than az.cmd for the signed callback URL: its ampersands are
@@ -119,6 +121,7 @@ $containerEnvironment = @(
     @{ name = 'SCAN_CONFIG_JSON'; value = $scanConfigJson }
     @{ name = 'COST_THRESHOLD_USD'; value = '100' }
     @{ name = 'COST_CACHE_HOURS'; value = '4' }
+    @{ name = 'JOB_RETRY_LIMIT'; value = "$replicaRetryLimit" }
     @{ name = 'EMAIL_TO'; value = $recipientList }
     @{ name = 'STORAGE_ACCOUNT'; value = $storage }
     @{ name = 'REPORT_CONTAINER'; value = 'reports' }
@@ -133,7 +136,7 @@ $payload = @{
         configuration = @{
             secrets = $secrets
             replicaTimeout = 21600
-            replicaRetryLimit = 2
+            replicaRetryLimit = $replicaRetryLimit
             triggerType = 'Schedule'
             scheduleTriggerConfig = @{ cronExpression = '0 15 * * 1'; parallelism = 1; replicaCompletionCount = 1 }
         }

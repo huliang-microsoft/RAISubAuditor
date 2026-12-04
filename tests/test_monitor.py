@@ -834,13 +834,14 @@ def test_main_reports_high_cost_unknown_and_keeps_complete_day_window(monkeypatc
     assert set(artifacts) == {"json", "csv", "html"}
 
 
-def test_cost_failure_prevents_report_and_success_email(monkeypatch) -> None:
+def test_cost_failure_prevents_report_and_sends_not_scanned_notice(monkeypatch) -> None:
     upload, send = configure_main(monkeypatch)
     monkeypatch.setattr("monitor.cost_rows", Mock(side_effect=RuntimeError("throttled")))
     with pytest.raises(RuntimeError, match="Failed subscriptions: test-subscription"):
         monitor.main()
     upload.assert_not_called()
-    send.assert_not_called()
+    send.assert_called_once()
+    assert send.call_args.args[1]["subject"].endswith(": not scanned (Failed)")
 
 
 def test_blob_failure_prevents_success_email(monkeypatch) -> None:
@@ -894,7 +895,7 @@ def _configure_two_subscriptions(monkeypatch) -> tuple[Mock, Mock]:
 
 
 @pytest.mark.parametrize("status", [403, 401])
-def test_subscription_without_permission_is_skipped_logged_and_reported_in_email(monkeypatch, caplog, status) -> None:
+def test_subscription_without_permission_gets_its_own_notice_not_in_other_reports(monkeypatch, caplog, status) -> None:
     import json
 
     upload, send = _configure_two_subscriptions(monkeypatch)
@@ -904,16 +905,19 @@ def test_subscription_without_permission_is_skipped_logged_and_reported_in_email
     )
     monkeypatch.setattr("monitor.cost_rows", Mock(side_effect=[[], denied]))
     monitor.main()
-    assert send.call_count == 1
-    payload = send.call_args.args[1]
-    assert payload["runId"].endswith("c920e969-c175-44e3-a64b-d3009bafe279")
-    assert "1 subscription(s) not scanned" in payload["subject"]
-    email = payload["html"]
-    assert email.index("Subscriptions not scanned in this run: 1") > email.index("Idle candidates")
+    assert send.call_count == 2
+    report, notice = (call.args[1] for call in send.call_args_list)
+    assert report["runId"].endswith("c920e969-c175-44e3-a64b-d3009bafe279")
+    assert "not scanned" not in report["subject"] and "f92fab0a" not in report["html"]
+    assert "scanIssues" not in json.loads(upload.call_args.args[-1]["json"][0])
+    assert notice["subject"] == (
+        "RAI cost monitor [Second / f92fab0a-38b9-44ed-b800-2ed55fa1b9d9]: not scanned (no permission)"
+    )
+    assert notice["runId"].endswith("f92fab0a-38b9-44ed-b800-2ed55fa1b9d9/not-scanned")
+    email = notice["html"]
+    assert "This subscription could not be scanned in this run" in email
     assert f"HTTP {status} AuthorizationFailed: The client &#x27;&lt;mi&gt;&#x27; does not have authorization" in email
     assert "Skipped: no permission" in email and "the denied call needed Cost Management Reader" in email
-    report = json.loads(upload.call_args.args[-1]["json"][0])
-    assert report["scanIssues"][0]["subscription_id"] == "f92fab0a-38b9-44ed-b800-2ed55fa1b9d9"
     assert "Second (f92fab0a-38b9-44ed-b800-2ed55fa1b9d9) skipped: no permission" in caplog.text
     assert "AuthorizationFailed" in caplog.text
 
@@ -933,23 +937,25 @@ def test_other_http_errors_still_fail_the_run_and_are_listed(monkeypatch) -> Non
     monkeypatch.setattr("monitor.cost_rows", Mock(side_effect=[[], error]))
     with pytest.raises(RuntimeError, match="Failed subscriptions: f92fab0a"):
         monitor.main()
-    assert send.call_count == 1
+    assert send.call_count == 2
+    assert "f92fab0a" not in send.call_args_list[0].args[1]["html"]
     email = send.call_args.args[1]["html"]
     assert ">Failed</span></td>" in email and ">HTTP 404</td>" in email
 
 
-def test_all_subscriptions_without_permission_send_error_email_without_failing(monkeypatch) -> None:
+def test_all_subscriptions_without_permission_send_one_notice_each_without_failing(monkeypatch) -> None:
     upload, send = _configure_two_subscriptions(monkeypatch)
     denied = _http_error(403, "https://management.azure.com/subscriptions/x/providers/Microsoft.CostManagement/query", ARM_DENIED)
     monkeypatch.setattr("monitor.cost_rows", Mock(side_effect=[denied, denied]))
     monitor.main()
     upload.assert_not_called()
-    assert send.call_count == 1
-    payload = send.call_args.args[1]
-    assert payload["to"] == "owner@example.com"
-    assert payload["subject"] == "RAI cost monitor: 2 subscription(s) not scanned"
-    assert "No configured subscription could be scanned" in payload["html"]
-    assert payload["html"].count("AuthorizationFailed") == 2
+    payloads = [call.args[1] for call in send.call_args_list]
+    assert [payload["subject"] for payload in payloads] == [
+        "RAI cost monitor [Dev / c920e969-c175-44e3-a64b-d3009bafe279]: not scanned (no permission)",
+        "RAI cost monitor [Second / f92fab0a-38b9-44ed-b800-2ed55fa1b9d9]: not scanned (no permission)",
+    ]
+    assert all(payload["to"] == "owner@example.com" for payload in payloads)
+    assert all(payload["html"].count("AuthorizationFailed") == 1 for payload in payloads)
 
 
 def test_failed_error_email_fails_the_run(monkeypatch) -> None:
